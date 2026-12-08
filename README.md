@@ -1,8 +1,15 @@
-# UDP 接收缓冲两档实测
+# UDP 遥测实测台：接收缓冲两档对比 + 双地址入口三阶段实测
 
-值班员怀疑机房的 UDP 遥测丢包与接收缓冲区有关。这个工具在 Linux 回环
-(`127.0.0.1`) 上用两个**独立绑定**的接收套接字，各跑一批**完全相同、带编号**的
-数据包，比较两档 `SO_RCVBUF` 下的丢包情况。
+值班员怀疑机房的 UDP 遥测丢包与接收缓冲区有关。这个工具包含两部分：
+
+1. **接收缓冲两档实测**（`udp_probe.py` + 首页上半部分）：在 Linux 回环
+   (`127.0.0.1`) 上用两个**独立绑定**的接收套接字，各跑一批**完全相同、带编号**的
+   数据包，比较两档 `SO_RCVBUF` 下的丢包情况。
+2. **双地址入口实测**（`dual_link.py` + 首页下半部分）：采集机用**同一个 UDP
+   端口**接两组遥测，用回环上的 `127.0.0.1`（入口 A）与 `127.0.0.2`（入口 B）
+   模拟两个入口；探针从**同一个套接字**向两处发**同号包**，采集端按报文实际到达
+   的目的地址分别记账并**从该地址发回执**，网页可选定一个入口依次跑
+   「双地址启用 → 停用一处 → 恢复」三个阶段。
 
 ## 运行
 
@@ -10,8 +17,20 @@
 docker compose up --build
 ```
 
-打开 <http://localhost:8080>，在表单里设置包数、漏发序号、接收停读时长和两档
-请求缓冲大小，点「开始实测」。
+打开 <http://localhost:8080>：
+
+* 上半部分是缓冲两档实测：设置包数、漏发序号、接收停读时长和两档请求缓冲大小，
+  点「开始实测」。
+* 下半部分是双地址三阶段实测：在「选择阶段二要停用的入口」里选 **入口 A
+  (127.0.0.1)** 或 **入口 B (127.0.0.2)**，设置每阶段同号包数，点
+  「开始双地址三阶段实测」。约 1 秒后逐阶段列出两个入口的**实收序号**、
+  **停用期读出丢弃数**、探针收回执数与**探针看到的回执源地址**（逐条可展开），
+  并给出 6 项自动核对结论与原始 JSON。
+
+两个功能的 UDP 收发都只发生在**容器自身的回环**上：双地址功能使用容器内
+`127.0.0.1`/`127.0.0.2` 上的同一 UDP 端口（默认 9100，可在表单或请求里改），
+由网页接口在容器内驱动，**不需要**把该 UDP 端口发布到宿主机；compose 只发布
+Web 的 8080/TCP。
 
 容器内需要 `CAP_NET_ADMIN`（compose 已声明）：工具优先用 `SO_RCVBUFFORCE`
 直接设置缓冲、只对本进程的套接字绕过 `net.core.rmem_max` 截断；没有该能力时
@@ -19,6 +38,70 @@ docker compose up --build
 两档很可能读回相同大小，页面会报「两档实际接收缓冲大小不同」不满足。
 `rmem_max` 是主机全局 sysctl，compose **不会**修改它；如果确实需要，请在宿主机
 上自行调高再启动，而不是在容器 sysctls 里设置。
+
+## 双地址实测的机制与语义
+
+### 拓扑与报文
+
+* 两个入口地址是 Linux 回环段 `127.0.0.0/8` 内的 `127.0.0.1` 与 `127.0.0.2`，
+  二者都在本机回环上，且共用采集端口（默认 9100/UDP）。
+* **探针**只创建一个 UDP 套接字（发送与收回执共用）。每个序号先向
+  `127.0.0.1:<port>` 发一个遥测包，再向 `127.0.0.2:<port>` 发一个**字节完全
+  相同、序号相同**的包。遥测包为 16 字节头 `<run_id(u64), seq(u32), magic(u32)>`.
+* **采集端**只创建一个 UDP 套接字，绑定 `0.0.0.0:<port>` 并开启
+  `IP_PKTINFO`；读线程用 `recvmsg` 取辅助消息里的 `in_pktinfo.ipi_addr`
+  作为报文**实际到达的目的地址**，据此把账记到入口 A 或 B。
+* 回执为 `<run_id, seq, RCPT magic, 目的地址(4 字节)>`（20 字节）。采集端用
+  `sendmsg` 携带 `IP_PKTINFO` 辅助消息、把 `ipi_spec_dst` 设为该报文的目的
+  地址，于是**回执的源 IP 就是对应入口地址、源端口就是采集端口**。探针在同一
+  套接字上 `recvmsg`，从 `recvfrom` 地址直接得到「探针看到的回执源地址」，
+  与回执里回显的目的地址互相核对。
+
+### 三阶段与停用/恢复语义
+
+一次 `/api/dual/run` 调用在**同一对套接字、同一个采集线程**内顺序执行三阶段，
+序号块跨阶段递增（每阶段 N 包时：阶段一 1..N、阶段二 N+1..2N、阶段三
+2N+1..3N），每个阶段都向两个地址发包：
+
+1. **`both_enabled` 双地址启用**：A、B 都应收到本阶段全部序号，回执源分别为
+   `127.0.0.1:<port>` 与 `127.0.0.2:<port>`。
+2. **`disable_one` 停用所选入口**（网页可选 A 或 B）：采集端读线程仍持续读
+   套接字，但对目的地址等于被停用入口的报文**读出即丢弃**——不写入实收账、
+   不发送回执，并累加 `discarded_while_disabled`。该计数等于本阶段发往该入口
+   的包数，证明报文确实到达采集端、停用是入口级开关而非网络中断。另一入口
+   记账与回执完全正常。
+3. **`restore` 恢复**：被停用入口重新记账、回执，但只处理阶段三的新序号块；
+   阶段二被丢弃的包早已从套接字读出，**不在任何队列里残留，因此不可能补记或
+   补发回执**。报告用「阶段三实收序号与阶段二序号块交集为空」「累计实收序号
+   恰为阶段一∪阶段三」两条检查显式证明这一点。
+
+阶段切换前编排器会等待采集端 `processed == 期望包数`（每个阶段期望 2N 个
+报文，含被丢弃的），保证快照完整且不会把上一阶段的迟到报文算到下一阶段。
+
+### HTTP 接口
+
+```sh
+curl -s -X POST http://localhost:8080/api/dual/run \
+  -H 'Content-Type: application/json' \
+  -d '{"disabled_entry":"B","packets_per_phase":12,"send_interval_ms":5,"port":9100}'
+```
+
+`disabled_entry` 接受 `"A"`/`"B"`/`"1"`/`"2"`/`"127.0.0.1"`/`"127.0.0.2"`；
+其余参数：`packets_per_phase`（1..500，默认 12）、`send_interval_ms`
+（0..1000，默认 5）、`receipt_quiet_ms`（50..2000，默认 150）、
+`settle_timeout_ms`（500..30000）、`port`（1024..65535，默认 9100）、
+`payload_bytes`（16..65500，默认 32）。参数非法返回 400；端口绑定等环境
+问题返回 500 与可读错误。响应含 `entries` 拓扑、三个 `phases`（每入口的
+`received_seq`、`discarded_while_disabled`、`receipt_count_probe`、
+`receipt_sources`、逐条 `receipts`）、6 项 `checks` 与 `overall_ok`。
+
+也可以不经过网页直接跑命令行（纯标准库，不需要 Flask）：
+
+```sh
+python3 dual_link.py                       # 默认参数，打印完整 JSON
+python3 dual_link.py config.json           # 配置文件同接口字段
+make dual-demo                             # 等价于 python3 dual_link.py
+```
 
 ## 测量语义
 
@@ -50,16 +133,66 @@ docker compose up --build
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt pytest
+.venv/bin/pip install -r requirements.txt pytest   # 或 pip install -r requirements-dev.txt
 PYTHONPATH=. .venv/bin/python -m pytest -q tests
 PYTHONPATH=. .venv/bin/python app.py
 ```
 
-`udp_probe.py` 不依赖 Flask，可单独运行：
+`udp_probe.py` 与 `dual_link.py` 都不依赖 Flask，可单独运行：
 
 ```sh
-python3 udp_probe.py config.json   # 输出完整 JSON 结果
+python3 udp_probe.py config.json   # 输出缓冲两档完整 JSON 结果
+python3 dual_link.py config.json   # 输出双地址三阶段完整 JSON 结果
 ```
+
+测试构成（共 26 项）：
+
+* `tests/test_udp_probe.py`、`tests/test_app.py`：原有缓冲实测的解析、判定
+  门控、真实回环丢包与 Web 接口测试；
+* `tests/test_dual_link.py`：入口选择归一化、`IP_PKTINFO` 解析、三阶段
+  真实双发/停用/恢复（A、B 两个方向）、采集端状态机直连测试；
+* `tests/test_dual_app.py`：网页包含双地址面板、`/api/dual/run` 三阶段
+  报告与参数校验。
+
+## 验证记录（双地址功能）
+
+在交付环境中实际执行过的核对（2026-12-08）：
+
+* `PYTHONPATH=. python -m pytest -q tests`：**26 passed**（含真实回环
+  UDP 用例）。
+* 以与容器相同的入口命令 `python app.py`（Flask 3.1.3，与
+  `requirements.txt` 同版本）启动后：
+  * `GET /` 返回 200，页面含双地址面板、两个地址、入口下拉框与提交脚本；
+    两段内联脚本经 `node --check` 语法通过；
+  * `POST /api/dual/run`（默认停用 B、每阶段 12 包，表单字符串取值）
+    返回 200、约 0.7 s，6 项检查全部通过：阶段一 A/B 各实收
+    `1..12` 且回执源为 `127.0.0.1:9100` / `127.0.0.2:9100`；阶段二 B
+    实收为空、回执 0 条、`discarded_while_disabled=12`，A 实收
+    `13..24`；阶段三 B 实收 `25..36`、回执源 `127.0.0.2:9100`，与阶段二
+    序号块 `13..24` 交集为空；
+  * 选择停用 A（8 包）的 HTTP 调用同样全部通过；非法入口/包数返回 400；
+    原有 `/api/run` 小批量回归正常（两档各 59 包全收）。
+* 用 jsdom 24 在 Node 22 中加载**真实首页**并执行页面脚本，把表单提交到
+  正在运行的服务器：选择 B 与选择 A 各跑一遍，均渲染出 3 张阶段卡、
+  6 行入口表、6 个「通过」标记、绿色总判定，回执源芯片同时包含两个地址，
+  停用入口显示「探针未收到回执」，原始 JSON 可解析，控制台零页面错误。
+* `docker-compose.yml` 通过 YAML 结构校验，`Dockerfile` 的 `COPY` 已包含
+  `dual_link.py`；`.dockerignore` 不排除任何运行所需文件。
+
+### 余项 / 环境限制
+
+* 当前 Agent 执行沙箱内**没有 Docker CLI、dockerd 或 `/var/run/docker.sock`**
+  （也无 root/sudo），因此未能在该沙箱内实际执行 `docker compose up --build`
+  与浏览器人工点击；已用等价方式验证：同一 Python/Flask 版本直接运行
+  `app.py`、真实 HTTP 调用、jsdom 执行真实页面脚本与完整 pytest。在具备
+  Docker 的环境按文首 `docker compose up --build` 启动后，打开
+  <http://localhost:8080> 下半部分即可演示；镜像内测试不会自动运行
+  （镜像只装运行依赖、只拷贝运行文件），测试在开发机或 CI 用
+  `make test` 执行。
+* 双地址演示只覆盖网络命名空间内的 Linux 回环（与原缓冲工具一致）；
+  跨主机、物理网卡与真实设备的源地址选择不在范围内。
+* 若 9100/UDP 被其它进程占用，接口会返回 500 并提示绑定失败；可在表单中
+  改端口（每次运行独立采集套接字，结束即释放，且有进程内串行锁）。
 
 ## 已知局限
 

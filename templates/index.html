@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>UDP 接收缓冲实测</title>
+<title>UDP 遥测实测台 · 缓冲两档与双地址入口</title>
 <style>
   :root {
     --bg: #0f172a; --panel: #1e293b; --line: #334155;
@@ -47,6 +47,30 @@
   .meta { color: var(--muted); font-size: 13px; margin-top: 10px; }
   .k { color: var(--muted); }
   .good { color: var(--ok); } .evil { color: var(--bad); } .zero { color: var(--warn); }
+  /* 双地址实测 */
+  .section-divider { border: 0; border-top: 1px solid var(--line); margin: 38px 0 8px; }
+  .dual-title { font-size: 21px; margin: 0 0 6px; }
+  .dual-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px 18px; }
+  label select { background: #0b1220; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; font-size: 15px; }
+  .table-wrap { overflow-x: auto; }
+  .seqcell { min-width: 150px; max-width: 340px; text-align: left; font-size: 12px; line-height: 1.5; word-break: break-all; color: var(--text); }
+  .seqcell.muted-seq { color: var(--muted); }
+  .chip { display: inline-block; background: #0b1220; border: 1px solid var(--line); border-radius: 999px; padding: 1px 10px; margin: 2px 4px 2px 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .chip.src-a { border-color: #1d4ed8; color: #93c5fd; }
+  .chip.src-b { border-color: #7c3aed; color: #c4b5fd; }
+  .phase-card { margin-top: 16px; }
+  .phase-card h3 { margin: 0 0 4px; font-size: 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .phase-badge { font-size: 11px; font-weight: 700; letter-spacing: .5px; color: var(--accent); border: 1px solid var(--accent); border-radius: 6px; padding: 1px 8px; text-transform: uppercase; }
+  .state-pill { border-radius: 999px; padding: 1px 10px; font-size: 12px; font-weight: 700; }
+  .state-pill.on { background: #064e3b; color: var(--ok); }
+  .state-pill.off { background: #450a0a; color: var(--bad); }
+  details.receipt-detail { margin-top: 10px; color: var(--muted); font-size: 12px; }
+  details.receipt-detail summary { cursor: pointer; color: var(--accent); }
+  .receipt-line { font-variant-numeric: tabular-nums; padding: 2px 0; word-break: break-all; }
+  .dual-verdict { border-radius: 10px; padding: 14px 16px; margin: 14px 0 4px; border: 1px solid; }
+  .dual-verdict.pass { background: #052e22; border-color: var(--ok); }
+  .dual-verdict.fail { background: #2a1215; border-color: var(--bad); }
+  .dual-verdict .big { font-size: 16px; font-weight: 700; margin-bottom: 4px; }
   @media (max-width: 640px) { th, td { padding: 6px; font-size: 13px; } }
 </style>
 </head>
@@ -120,6 +144,67 @@
     <h2>原始结果</h2>
     <div class="panel"><pre id="raw" style="overflow:auto; max-height:340px; margin:0; color:var(--muted); font-size:12px;"></pre></div>
   </div>
+
+  <hr class="section-divider">
+
+  <section id="dual-section" aria-labelledby="dual-title">
+    <h2 class="dual-title" id="dual-title">双地址入口实测：同一 UDP 端口接两组遥测</h2>
+    <p class="sub">
+      用 Linux 回环上的两个地址模拟两个采集入口：<strong>入口 A = 127.0.0.1</strong>、
+      <strong>入口 B = 127.0.0.2</strong>（同属 127.0.0.0/8 回环段，共用同一个 UDP 端口）。
+      探针从<strong>同一个套接字</strong>向两处发送<strong>同序号</strong>包；采集端用单个套接字
+      开启 <code>IP_PKTINFO</code>，按报文<strong>实际到达的目的地址</strong>分别记账，
+      并用 <code>sendmsg</code> 携带 <code>IP_PKTINFO</code> <strong>从该地址发回执</strong>；
+      探针在同一套接字上收回执，按回执源地址辨认入口。
+    </p>
+
+    <div class="panel">
+      <form id="dual-form">
+        <div class="dual-grid">
+          <label>选择阶段二要停用的入口
+            <select name="disabled_entry" id="dual-disabled">
+              {% for e in dual_entries %}
+              <option value="{{ e.id }}" {% if e.id == dual_defaults.disabled_entry %}selected{% endif %}>
+                {{ e.name }} — {{ e.address }}（{{ e.note }}）
+              </option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>每阶段同号包数（1..{{ 500 }}）
+            <input type="number" name="packets_per_phase" min="1" max="500" value="{{ dual_defaults.packets_per_phase }}" required>
+          </label>
+          <label>同序号两步发送间隔（毫秒）
+            <input type="number" name="send_interval_ms" min="0" max="1000" value="{{ dual_defaults.send_interval_ms }}" required>
+          </label>
+          <label>采集端 UDP 端口（两处共用）
+            <input type="number" name="port" min="1024" max="65535" value="{{ dual_defaults.port }}" required>
+          </label>
+        </div>
+        <div class="hint">
+          一次运行按顺序执行三个阶段，<strong>每个阶段都向两个地址发包</strong>，序号块跨阶段递增
+          （阶段一 1..N、阶段二 N+1..2N、阶段三 2N+1..3N），便于核对停用期序号是否被补记。
+          阶段二只有选中入口停止记账与回执；其报文到达采集端后被读出即丢弃（页面给出丢弃计数）。
+          阶段三恢复后只统计新序号；停用期间的包不会补记、也不会补发回执。
+          全程在容器/本机回环内完成，无需发布额外 UDP 端口。
+        </div>
+        <div class="actions">
+          <button id="dual-run-btn" type="submit">开始双地址三阶段实测</button>
+          <span id="dual-status">等待运行</span>
+        </div>
+        <div id="dual-error" hidden></div>
+      </form>
+    </div>
+
+    <div id="dual-output" hidden>
+      <div class="dual-verdict" id="dual-verdict"></div>
+      <h2>逐项核对</h2>
+      <div class="panel"><div id="dual-checks"></div></div>
+      <h2>逐阶段：各入口实收序号与探针看到的回执源地址</h2>
+      <div id="dual-phases"></div>
+      <h2>双地址原始结果</h2>
+      <div class="panel"><pre id="dual-raw" style="overflow:auto; max-height:340px; margin:0; color:var(--muted); font-size:12px;"></pre></div>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -219,6 +304,144 @@ form.addEventListener('submit', async (ev) => {
     statusEl.textContent = '失败';
   } finally {
     btn.disabled = false;
+  }
+});
+</script>
+
+<script>
+/* 双地址三阶段实测：调用 /api/dual/run 并逐阶段渲染。 */
+const dualForm = document.getElementById('dual-form');
+const dualBtn = document.getElementById('dual-run-btn');
+const dualStatus = document.getElementById('dual-status');
+const dualError = document.getElementById('dual-error');
+const dualOutput = document.getElementById('dual-output');
+const dualVerdict = document.getElementById('dual-verdict');
+const dualChecks = document.getElementById('dual-checks');
+const dualPhases = document.getElementById('dual-phases');
+const dualRaw = document.getElementById('dual-raw');
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function seqList(seq) {
+  return seq.length ? seq.join(', ') : '（无）';
+}
+
+function sourceChips(e) {
+  if (!e.receipt_sources.length) return '<span class="zero">无回执</span>';
+  const cls = e.id === 'A' ? 'src-a' : 'src-b';
+  return e.receipt_sources.map(s => `<span class="chip ${cls}">${esc(s)}</span>`).join('');
+}
+
+function renderDualChecks(r) {
+  dualChecks.innerHTML = r.checks.map(c => `
+    <div class="cond">
+      <span class="tag ${c.ok ? 'ok' : 'bad'}">${c.ok ? '通过' : '未过'}</span>
+      <span class="txt">
+        <strong>${esc(c.name)}</strong>
+        <span>${esc(c.detail)}</span>
+      </span>
+    </div>`).join('');
+  dualVerdict.className = 'dual-verdict ' + (r.overall_ok ? 'pass' : 'fail');
+  dualVerdict.innerHTML = `<div class="big">${r.overall_ok ? '✅ 三阶段行为全部符合预期' : '❌ 存在未通过核对项'}</div>
+    <div>${esc(r.conclusion)}</div>
+    <div class="meta" style="margin-bottom:0">运行编号 ${r.run_id} · 采集端 ${esc(r.topology.collector_bind)} ·
+      停用选择：${esc(r.config.disabled_entry)}（${esc(r.config.disabled_address)}）· 每阶段 ${r.config.packets_per_phase} 个同号包</div>`;
+}
+
+function renderDualPhase(p) {
+  const rows = p.entries.map(e => {
+    const statePill = e.enabled
+      ? '<span class="state-pill on">启用记账/回执</span>'
+      : '<span class="state-pill off">停用</span>';
+    const seqClass = e.received_seq.length ? 'seqcell good' : 'seqcell evil';
+    const discard = e.discarded_while_disabled
+      ? `<span class="evil">${e.discarded_while_disabled}</span>` : '0';
+    return `<tr>
+      <td>
+        <strong>${esc(e.name)}</strong><br>
+        <span class="k">${esc(e.address)}</span><br>
+        ${statePill}
+      </td>
+      <td class="seqcell muted-seq">${seqList(p.sent_seq)}</td>
+      <td class="${seqClass}">${seqList(e.received_seq)}</td>
+      <td>${e.received_count}</td>
+      <td>${discard}</td>
+      <td>${e.receipt_count_probe}</td>
+      <td style="text-align:left">${sourceChips(e)}</td>
+    </tr>`;
+  }).join('');
+
+  const receiptDetails = p.entries.map(e => {
+    if (!e.receipts.length) {
+      return `<div class="receipt-line"><strong>${esc(e.name)}（${esc(e.address)}）</strong>：探针未收到回执</div>`;
+    }
+    const lines = e.receipts.map(rc =>
+      `<div class="receipt-line">#${rc.seq} → 回执源 <strong>${esc(rc.source)}</strong>（回执回显目的地址 ${esc(rc.echo_address)}）</div>`
+    ).join('');
+    return `<div style="margin-bottom:6px"><strong>${esc(e.name)}（${esc(e.address)}）</strong><br>${lines}</div>`;
+  }).join('');
+
+  return `<div class="panel phase-card">
+    <h3>${esc(p.name)} <span class="phase-badge">${esc(p.id)}</span>
+      <span class="k" style="font-size:12px;font-weight:400">采集端收口 ${p.processed_packets}/${p.expected_packets} 包${p.settled ? '' : '（等待超时）'}</span>
+    </h3>
+    <p class="sub" style="margin:0 0 8px">${esc(p.description)}</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>入口 / 地址 / 状态</th>
+            <th>本阶段两处同发序号</th>
+            <th>采集端按目的地址实收序号</th>
+            <th>实收数</th>
+            <th>停用期读出丢弃数</th>
+            <th>探针收回执数</th>
+            <th>探针看到的回执源地址</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <details class="receipt-detail">
+      <summary>展开探针逐条回执来源（${p.entries.reduce((s, e) => s + e.receipt_count_probe, 0)} 条）</summary>
+      <div style="margin-top:8px">${receiptDetails}</div>
+    </details>
+  </div>`;
+}
+
+function renderDual(r) {
+  renderDualChecks(r);
+  dualPhases.innerHTML = r.phases.map(renderDualPhase).join('');
+  dualRaw.textContent = JSON.stringify(r, null, 2);
+  dualOutput.hidden = false;
+}
+
+dualForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  dualError.hidden = true;
+  dualOutput.hidden = true;
+  dualBtn.disabled = true;
+  dualStatus.textContent = '正在顺序执行阶段一→阶段二→阶段三（每阶段双发），请稍候…';
+  const body = Object.fromEntries(new FormData(dualForm).entries());
+  try {
+    const resp = await fetch('/api/dual/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+    renderDual(data);
+    dualStatus.textContent = '完成 · ' + new Date().toLocaleTimeString('zh-CN')
+      + (data.overall_ok ? ' · 全部核对通过' : ' · 有核对项未通过');
+  } catch (err) {
+    dualError.textContent = '双地址实测失败：' + err.message;
+    dualError.hidden = false;
+    dualStatus.textContent = '失败';
+  } finally {
+    dualBtn.disabled = false;
   }
 });
 </script>
